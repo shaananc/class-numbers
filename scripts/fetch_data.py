@@ -37,7 +37,23 @@ def get(url, timeout=60):
         body = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
-        return body.decode("utf-8", "replace")
+        text = body.decode("utf-8", "replace")
+        if text.strip().startswith("Site name is not valid."):
+            raise SISResponseError("Tufts SIS returned 'Site name is not valid' (HTTP 200)")
+        return text
+
+
+class SISResponseError(RuntimeError):
+    """Unexpected response from the public Tufts SIS service."""
+
+
+def error_summary(error):
+    # Do not log upstream HTML, response excerpts, or session details.
+    if isinstance(error, SISResponseError):
+        return str(error)
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    return type(error).__name__
 
 
 def jsonp(iscript, params, retries=3):
@@ -50,12 +66,13 @@ def jsonp(iscript, params, retries=3):
             m = re.search(r"^\s*cb\((.*)\)\s*;?\s*$", text, re.S)
             if m:
                 return json.loads(m.group(1))
-            last = RuntimeError(f"non-JSONP response ({text[:80]!r})")
-        except Exception as e:  # noqa: BLE001 - retry any transport error
+            last = SISResponseError("expected JSONP but received another response")
+        except (OSError, ValueError, SISResponseError) as e:
             last = e
-        time.sleep(1.5 * (attempt + 1))
-        establish_session()
-    raise RuntimeError(f"{iscript} failed: {last}")
+        if attempt + 1 < retries:
+            time.sleep(1.5 * (attempt + 1))
+            establish_session()
+    raise SISResponseError(f"{iscript}: {error_summary(last)}")
 
 
 def establish_session():
@@ -81,14 +98,17 @@ def candidate_terms():
 
 
 def probe_term(code):
-    try:
-        res = jsonp("IScript_getSearchresultsAll3", {
-            "term": code, "career": "ALL", "subject": "CS",
-            "course": "", "attr": "", "keyword": "", "instructor": "",
-        }, retries=1)
-        return bool(res.get("searchResults"))
-    except Exception:
-        return False
+    res = jsonp("IScript_getSearchresultsAll3", {
+        "term": code, "career": "ALL", "subject": "CS",
+        "course": "", "attr": "", "keyword": "", "instructor": "",
+    }, retries=1)
+    return bool(search_results(res))
+
+
+def search_results(response):
+    if not isinstance(response, dict) or not isinstance(response.get("searchResults"), list):
+        raise SISResponseError("course response has no searchResults list")
+    return response["searchResults"]
 
 
 def compact_meeting(m):
@@ -132,7 +152,7 @@ def build_term(term):
         "term": term, "career": "ALL", "subject": "",
         "course": "", "attr": "", "keyword": "", "instructor": "",
     })
-    results = dump.get("searchResults", [])
+    results = search_results(dump)
     courses = []
     class_nums = []
     for c in results:
@@ -181,6 +201,8 @@ def build_term(term):
         if course["sections"]:
             courses.append(course)
 
+    if not courses:
+        raise SISResponseError("full course search returned no publishable courses")
     print(f"[{term}] {len(courses)} courses, {len(class_nums)} sections; "
           f"fetching enrollment details…", flush=True)
     details = {}
@@ -217,11 +239,21 @@ def build_term(term):
 
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
-    establish_session()
-
-    terms = [t for t in candidate_terms() if probe_term(t)]
+    stage = "guest session"
+    try:
+        establish_session()
+        terms = []
+        for term in candidate_terms():
+            stage = f"term {term} discovery"
+            if probe_term(term):
+                terms.append(term)
+    except (OSError, ValueError, SISResponseError) as e:
+        print(f"SIS upstream failure ({stage}): {error_summary(e)}; keeping existing data",
+              file=sys.stderr)
+        sys.exit(1)
     if not terms:
-        print("no active terms found — leaving existing data untouched", file=sys.stderr)
+        print("SIS returned empty search results for all candidate terms; keeping existing data",
+              file=sys.stderr)
         sys.exit(1)
     print(f"active terms: {', '.join(terms)}", flush=True)
 
