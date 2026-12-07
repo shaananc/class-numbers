@@ -21,8 +21,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PORTAL_URL = "https://sis.it.tufts.edu/psp/paprd/EMPLOYEE/EMPL/h/?tab=TFP_CLASS_SEARCH"
-BASE = "https://siscs.it.tufts.edu/psc/csprd/EMPLOYEE/HRMS/s/WEBLIB_CLS_SRCH.ISCRIPT1.FieldFormula."
+PORTAL_URL = "https://sis.it.tufts.edu/psp/paprod/EMPLOYEE/EMPL/h/?tab=TFP_CLASS_SEARCH"
+BASE = "https://siscs.it.tufts.edu/psc/csprod/EMPLOYEE/HRMS/s/WEBLIB_CLS_SRCH.ISCRIPT1.FieldFormula."
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 USER_AGENT = "class-numbers/1.0 (static class search mirror; github.com/shaananc/class-numbers)"
 DETAIL_WORKERS = 10
@@ -40,11 +40,17 @@ def get(url, timeout=60):
         text = body.decode("utf-8", "replace")
         if text.strip().startswith("Site name is not valid."):
             raise SISResponseError("Tufts SIS returned 'Site name is not valid' (HTTP 200)")
+        if text.lstrip().startswith("Java Exception: java.lang.OutOfMemoryError"):
+            raise SISCapacityError("Tufts SIS reported a Java heap-space error")
         return text
 
 
 class SISResponseError(RuntimeError):
     """Unexpected response from the public Tufts SIS service."""
+
+
+class SISCapacityError(SISResponseError):
+    """The upstream SIS could not serialize a full search response."""
 
 
 def error_summary(error):
@@ -67,6 +73,8 @@ def jsonp(iscript, params, retries=3):
             if m:
                 return json.loads(m.group(1))
             last = SISResponseError("expected JSONP but received another response")
+        except SISCapacityError:
+            raise
         except (OSError, ValueError, SISResponseError) as e:
             last = e
         if attempt + 1 < retries:
@@ -146,13 +154,43 @@ def fetch_details(term, class_num):
     return out
 
 
+def fetch_search_rows(term):
+    params = {"term": term, "career": "ALL", "subject": "",
+              "course": "", "attr": "", "keyword": "", "instructor": ""}
+    try:
+        return search_results(jsonp("IScript_getSearchresultsAll3", params))
+    except SISCapacityError:
+        print(f"[{term}] SIS bulk search exhausted its heap; fetching one subject at a time",
+              flush=True)
+
+    subjects = jsonp("IScript_getSubjects", {"term": term, "career": "ALL"})
+    if not isinstance(subjects, list) or not all(isinstance(row, dict) for row in subjects):
+        raise SISResponseError("subject list has an unexpected format")
+    codes = sorted({row["value"].strip() for row in subjects
+                    if isinstance(row.get("value"), str) and row["value"].strip()})
+    if not codes:
+        raise SISResponseError("subject list is empty; can't safely replace the catalog")
+    rows = []
+    seen = set()
+    for i, subject in enumerate(codes, 1):
+        try:
+            batch = search_results(jsonp("IScript_getSearchresultsAll3",
+                                         {**params, "subject": subject}))
+        except (OSError, ValueError, SISResponseError) as e:
+            raise SISResponseError(f"subject {subject}: {error_summary(e)}") from e
+        for row in batch:
+            key = json.dumps(row, sort_keys=True, separators=(",", ":"))
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+        if i % 25 == 0 or i == len(codes):
+            print(f"[{term}] subject batches {i}/{len(codes)}", flush=True)
+    return rows
+
+
 def build_term(term):
     print(f"[{term}] fetching search dump…", flush=True)
-    dump = jsonp("IScript_getSearchresultsAll3", {
-        "term": term, "career": "ALL", "subject": "",
-        "course": "", "attr": "", "keyword": "", "instructor": "",
-    })
-    results = search_results(dump)
+    results = fetch_search_rows(term)
     courses = []
     class_nums = []
     for c in results:
@@ -205,6 +243,7 @@ def build_term(term):
         raise SISResponseError("full course search returned no publishable courses")
     print(f"[{term}] {len(courses)} courses, {len(class_nums)} sections; "
           f"fetching enrollment details…", flush=True)
+    class_nums = list(dict.fromkeys(class_nums))
     details = {}
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
@@ -273,19 +312,13 @@ def main():
         return now
 
     index = []
+    failed_terms = []
     for term in terms:
         try:
             data = build_term(term)
         except Exception as e:  # noqa: BLE001 - keep previous data for a term that fails
             print(f"[{term}] FAILED: {e}", file=sys.stderr)
-            old = os.path.join(DATA_DIR, f"{term}.json")
-            if os.path.exists(old):
-                with open(old) as f:
-                    prev = json.load(f)
-                index.append({"term": term, "label": prev["label"],
-                              "generated": prev["generated"],
-                              "first_seen": first_seen(term),
-                              "courses": len(prev["courses"])})
+            failed_terms.append(term)
             continue
         with open(os.path.join(DATA_DIR, f"{term}.json"), "w") as f:
             json.dump(data, f, separators=(",", ":"))
@@ -294,8 +327,9 @@ def main():
                       "first_seen": first_seen(term),
                       "courses": len(data["courses"])})
 
-    if not index:
-        print("every term failed — aborting without writing index", file=sys.stderr)
+    if failed_terms:
+        print(f"Failed terms: {', '.join(failed_terms)}; not publishing partial data",
+              file=sys.stderr)
         sys.exit(1)
 
     # subject code -> full name, for the subject dropdown; best effort, since the

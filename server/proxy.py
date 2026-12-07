@@ -26,8 +26,8 @@ import urllib.parse
 import urllib.request
 
 LISTEN = ("127.0.0.1", 8300)
-PORTAL_URL = "https://sis.it.tufts.edu/psp/paprd/EMPLOYEE/EMPL/h/?tab=TFP_CLASS_SEARCH"
-DETAILS_URL = ("https://siscs.it.tufts.edu/psc/csprd/EMPLOYEE/HRMS/s/"
+PORTAL_URL = "https://sis.it.tufts.edu/psp/paprod/EMPLOYEE/EMPL/h/?tab=TFP_CLASS_SEARCH"
+DETAILS_URL = ("https://siscs.it.tufts.edu/psc/csprod/EMPLOYEE/HRMS/s/"
                "WEBLIB_CLS_SRCH.ISCRIPT1.FieldFormula.IScript_getResultsDetails")
 USER_AGENT = "class-numbers-live/1.0 (github.com/shaananc/class-numbers)"
 
